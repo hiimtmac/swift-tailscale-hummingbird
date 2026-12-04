@@ -1,0 +1,24 @@
+# Weekly dependency update pull requests for SwiftPM and GitHub Actions.
+# While the sibling repositories are private, add DEPS_PAT as a Dependabot
+# secret (Settings > Secrets and variables > Dependabot) so SwiftPM updates can
+# resolve them; delete the registry once they are public.
+version: 2
+registries:
+  hiimtmac:
+    type: git
+    url: https://github.com
+    username: x-access-token
+    password: ${{ secrets.DEPS_PAT }}
+updates:
+  - package-ecosystem: swift
+    directories:
+      - "/"
+    registries:
+      - hiimtmac
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
