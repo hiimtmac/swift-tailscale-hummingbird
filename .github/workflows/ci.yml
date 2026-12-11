@@ -1,6 +1,6 @@
 # CI for swift-tailscale-hummingbird. Every job is "setup, then make TARGET": run the same make
-# targets locally to reproduce it. Manual dispatch only while the repositories
-# are private; enable the commented triggers at launch (pull requests and main
+# targets locally to reproduce it. Manual dispatch only until launch; enable
+# the commented triggers then (pull requests and main
 # run the checks suite, the nightly schedule runs every suite).
 name: CI
 
@@ -47,7 +47,6 @@ jobs:
       - uses: hiimtmac/swift-tailscale/.github/actions/setup@main
         with:
           package-path: swift-tailscale-hummingbird
-          deps-token: ${{ secrets.DEPS_PAT }}
           cache: test
       - run: make build test
         working-directory: swift-tailscale-hummingbird
@@ -64,7 +63,6 @@ jobs:
       - uses: hiimtmac/swift-tailscale/.github/actions/setup@main
         with:
           package-path: swift-tailscale-hummingbird
-          deps-token: ${{ secrets.DEPS_PAT }}
       - run: make lint
         working-directory: swift-tailscale-hummingbird
 
@@ -84,7 +82,6 @@ jobs:
       - uses: hiimtmac/swift-tailscale/.github/actions/setup@main
         with:
           package-path: swift-tailscale-hummingbird
-          deps-token: ${{ secrets.DEPS_PAT }}
       - run: make ${{ matrix.target }}
         working-directory: swift-tailscale-hummingbird
 
@@ -100,7 +97,6 @@ jobs:
       - uses: hiimtmac/swift-tailscale/.github/actions/setup@main
         with:
           package-path: swift-tailscale-hummingbird
-          deps-token: ${{ secrets.DEPS_PAT }}
           cache: release
       - run: make test-release
         working-directory: swift-tailscale-hummingbird
