@@ -1,0 +1,22 @@
+.DS_Store
+# Personal editor state
+/.vscode/
+.build
+# SwiftPM state stays local, except mirror configuration for reviewed provider forks.
+**/.swiftpm/*
+!**/.swiftpm/configuration/
+**/.swiftpm/configuration/*
+!**/.swiftpm/configuration/mirrors.json
+/Packages
+# A library's lockfile does not reach its consumers; SwiftPM resolves this
+# package's dependencies from its manifest.
+/Package.resolved
+xcuserdata/
+DerivedData/
+.netrc
+
+# Python bytecode from tooling and validation helpers
+__pycache__/
+
+# package-benchmark baselines from Benchmarks/
+.benchmarkBaselines
