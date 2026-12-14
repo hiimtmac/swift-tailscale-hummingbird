@@ -14,7 +14,7 @@ Hummingbird is built on SwiftNIO channels. A tailnet node does not hand out NIO 
 - ``HTTPServer/run(node:on:onListening:)`` owns the listener and every accepted connection. Cancelling it stops acceptance, cancels the connection workers and joins them before the listener is released.
 - A failing connection is logged at debug level and isolated. A listener failure, or a failure to clean up, ends `run` with an error instead of retrying a failed accept forever.
 - A connection with no request in progress for `idleTimeout` (60 seconds by default) is closed, so idle or slow peers cannot hold every connection slot. Pass `idleTimeout: nil` to keep a connection until the peer closes it or the server is cancelled.
-- The adapter uses Hummingbird's child-channel API, not `Application.run()`. Application services, startup and shutdown hooks, automatic request IDs and the automatic `Date` and `Server` headers are not invoked; add the middleware you need explicitly.
+- The adapter uses Hummingbird's child-channel API, not `Application.run()`. Application services, startup and shutdown hooks and the automatic `Date` and `Server` headers are not invoked; add the middleware you need explicitly. Each request still gets its own ID, as with `Application.run()`: the handler adds `hb.request.id` to a copy of its logger, so `context.id` works, and binds that logger as `Logger.current` while the request is served. `context.id` reads that metadata, so the logger's handler must keep metadata (swift-log's no-op handler discards it).
 
 HTTP/2 and HTTP upgrades are outside this adapter's scope.
 

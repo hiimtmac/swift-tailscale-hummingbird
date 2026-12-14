@@ -44,29 +44,27 @@ public struct HTTPConnectionHandler: Sendable {
 		let chunkBytes = min(16_384, max(1, limits.pendingWriteBytes / 2))
 		let configuration = HTTP1Channel.Configuration(idleTimeout: idleTimeout.map { TimeAmount($0) })
 		let responder: HTTPChannelHandler.Responder = { request, writer, channel in
-			let context = Responder.Context(source: .init(channel: channel, logger: logger))
-			let response: Response
-			do {
-				response = try await responder.respond(to: request, context: context)
-			} catch let error as HTTPParserError {
-				throw error
-			} catch is CancellationError {
-				throw CancellationError()
-			} catch {
-				logger.debug("Unhandled request error", metadata: ["error": "\(error)"])
-				response = Response(status: .internalServerError)
+			// As in Hummingbird's `Application.run()`: each request gets its own
+			// ID in a copy of the logger, which `RequestContext.id` requires, and
+			// that logger is `Logger.current` while the request is served.
+			var requestLogger = logger
+			requestLogger[metadataKey: "hb.request.id"] = .stringConvertible(RequestID())
+			let response = try await withLogger(requestLogger) { logger in
+				try await Self.respond(to: request, channel: channel, responder: responder, logger: logger)
 			}
 			// The async writer flushes the head; the paced body writer's barriers
 			// and its finish bound everything after it. Awaiting a separate head
 			// barrier cost every response another event-loop round trip.
 			let bodyWriter = try await writer.writeHead(response.head)
-			do {
-				try await response.body.write(
-					PacedResponseBodyWriter(base: bodyWriter, channel: channel, chunkBytes: chunkBytes)
-				)
-			} catch let error as HTTPParserError {
-				// A head has already been sent; do not let the provider send a second one.
-				throw ResponseBodyFailure.parseErrorAfterHead(error)
+			try await withLogger(requestLogger) { _ in
+				do {
+					try await response.body.write(
+						PacedResponseBodyWriter(base: bodyWriter, channel: channel, chunkBytes: chunkBytes)
+					)
+				} catch let error as HTTPParserError {
+					// A head has already been sent; do not let the provider send a second one.
+					throw ResponseBodyFailure.parseErrorAfterHead(error)
+				}
 			}
 		}
 		let http = HTTP1Channel(responder: responder, configuration: configuration)
@@ -80,6 +78,28 @@ public struct HTTPConnectionHandler: Sendable {
 		} catch {
 			throw .tls(error)
 		}
+	}
+
+	private static func respond<Responder: HTTPResponder>(
+		to request: Request,
+		channel: any Channel,
+		responder: Responder,
+		logger: Logger
+	) async throws -> Response
+	where Responder.Context: RequestContext, Responder.Context.Source == ApplicationRequestContextSource {
+		let context = Responder.Context(source: .init(channel: channel, logger: logger))
+		let response: Response
+		do {
+			response = try await responder.respond(to: request, context: context)
+		} catch let error as HTTPParserError {
+			throw error
+		} catch is CancellationError {
+			throw CancellationError()
+		} catch {
+			logger.debug("Unhandled request error", metadata: ["error": "\(error)"])
+			response = Response(status: .internalServerError)
+		}
+		return response
 	}
 
 	public func handle(

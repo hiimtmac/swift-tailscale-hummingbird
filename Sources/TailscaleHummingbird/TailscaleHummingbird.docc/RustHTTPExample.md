@@ -48,8 +48,8 @@ The Swift tests compare the adapter's responses with the committed fixture `Test
 `--write` does not refresh the asset copies. Live acceptance runs the example listener next to the pinned Go peer over direct and forced-DERP paths, for both address families:
 
 ```sh
-# From the swift-tailscale monorepo workspace.
-python3 scripts/interop.py run tcp-bridge --runner <TailscaleHummingbirdTests runner> --application
+# From this package, with swift-tailscale checked out beside it (or CORE=<checkout>).
+make interop SCENARIO=tcp-bridge ARGS='--runner <TailscaleHummingbirdTests runner> --application'
 ```
 
 `--grpc-runner <runner>` adds the shared-node gRPC composition to the same fixture. `--application` cannot be combined with the timed diagnostics.
