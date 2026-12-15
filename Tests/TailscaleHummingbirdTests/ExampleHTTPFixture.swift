@@ -3,7 +3,6 @@
 
 import class Foundation.Bundle
 import Hummingbird
-import NIOPosix
 import PlatformFoundation
 @_spi(TestSupport) import Tailscale
 import TailscaleHummingbird
@@ -55,26 +54,27 @@ enum ExampleHTTPFixture {
 		}
 	}
 
+	/// Sends raw request bytes and returns everything the server sends until EOF.
+	static func receive(
+		node: TailscaleNode,
+		endpoint: SocketEndpoint,
+		request: String
+	) async throws(any Error) -> [UInt8] {
+		try await node.withTCPConnection(to: endpoint) { stream in
+			try await stream.writeAll(Array(request.utf8))
+			var bytes: [UInt8] = []
+			while let chunk = try await stream.receive() { bytes.append(contentsOf: chunk) }
+			return bytes
+		}
+	}
+
 	static func withServer(
 		body: @Sendable (TailscaleNode, SocketEndpoint) async throws(any Error) -> Void
 	) async throws(any Error) {
-		try await MultiThreadedEventLoopGroup.withEventLoopGroup(numberOfThreads: 1) { loops in
-			try await BridgeNodeFixture.withNode { node in
-				let endpoint = try await SocketEndpoint(address: node.ipv4Address(), port: 8099)
-				let handler = try HTTPConnectionHandler(responder: routes().router().buildResponder())
-				let server = HTTPServer(at: endpoint, handler: handler)
-				let (ready, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-				defer { signal.finish() }
-				try await withThrowingTaskGroup(of: Void.self) { group in
-					defer { group.cancelAll() }
-					group.addTask { try await server.run(node: node, on: loops) { _ in signal.yield(()) } }
-					var iterator = ready.makeAsyncIterator()
-					_ = try #require(await iterator.next())
-					try await body(node, endpoint)
-					group.cancelAll()
-					try await group.waitForAll()
-				}
-			}
-		}
+		try await ApplicationFixture.withApplication(
+			responder: routes().router().buildResponder(),
+			port: 8099,
+			body: body
+		)
 	}
 }

@@ -12,24 +12,24 @@ import TailscaleHummingbird
 import Testing
 
 struct ManagedHTTPAdapterProbe: Sendable {
-	let handler: HTTPConnectionHandler
+	let manager: ManagedCertificate
+	let responder: RouterResponder<BasicRequestContext>
 
-	init(manager: ManagedCertificate) throws(any Error) {
+	init(manager: ManagedCertificate) {
 		let router = Router()
 		router.get("/") { _, _ in "managed HTTPS" }
-		self.handler = try HTTPConnectionHandler(
-			responder: router.buildResponder(),
-			transportSecurity: .managed(manager)
-		)
+		self.manager = manager
+		self.responder = router.buildResponder()
 	}
 
 	func verify(root: NIOSSLCertificate) async throws(any Error) {
 		var configuration = TLSConfiguration.makeClientConfiguration()
 		configuration.trustRoots = .certificates([root])
 		let context = try NIOSSLContext(configuration: configuration)
-		try await BridgeConnectionFixture.withPair { stream, loop in
-			try await handler.handle(stream: stream, on: loop)
-		} client: { stream in
+		try await ApplicationFixture.withConnection(
+			responder: responder,
+			transportSecurity: .managed(manager)
+		) { stream in
 			try await TCPChannelBridge().withChannel(
 				stream: stream,
 				on: MultiThreadedEventLoopGroup.singleton.next(),

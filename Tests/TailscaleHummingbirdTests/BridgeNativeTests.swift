@@ -10,7 +10,7 @@ import NIOSSL
 import PlatformFoundation
 import ServiceLifecycle
 @_spi(AdapterSupport) import TailscaleHTTPS
-@testable import TailscaleHummingbird
+import TailscaleHummingbird
 @_spi(AdapterSupport) import TailscaleNIO
 import TailscaleServiceLifecycle
 @_spi(TestSupport) import TailscaleTestSupport
@@ -109,7 +109,6 @@ struct BridgeNativeTests {
 		}
 		let responder = router.buildResponder()
 		let logger = Logger(label: "bridge-native-proof")
-		let http = try HTTPConnectionHandler(responder: responder, logger: logger)
 		let environment = ProcessInfo.processInfo.environment
 		let certificatePath = try #require(environment["SWIFT_TAILSCALE_BRIDGE_TLS_CERT"])
 		let keyPath = try #require(environment["SWIFT_TAILSCALE_BRIDGE_TLS_KEY"])
@@ -120,11 +119,7 @@ struct BridgeNativeTests {
 			privateKey: .privateKey(key)
 		)
 		let application = environment["SWIFT_TAILSCALE_BRIDGE_APPLICATION"] == "1"
-		let example =
-			if application {
-				try HTTPConnectionHandler(responder: ExampleHTTPFixture.routes().router().buildResponder())
-			} else { http }
-		let https = try HTTPConnectionHandler(responder: responder, logger: logger, transportSecurity: .custom(tls))
+		let example = try ExampleHTTPFixture.routes().router().buildResponder()
 
 		let addresses = try await [node.ipv4Address(), node.ipv6Address()]
 		let ready = BridgeListenerReadiness()
@@ -133,15 +128,30 @@ struct BridgeNativeTests {
 			for address in addresses {
 				for port: UInt16 in application ? [8091, 8092, 8093, 8094, 8095] : [8091, 8092, 8093, 8094] {
 					services.addTask {
-						try await listen(
-							node: node,
-							address: address,
-							port: port,
-							loop: loop,
-							http: port == 8095 ? example : port == 8094 ? https : http,
-							logger: logger,
-							ready: ready
-						)
+						let endpoint = SocketEndpoint(address: address, port: port)
+						switch port {
+						case 8095:
+							try await serveApplication(
+								responder: example,
+								node: node,
+								endpoint: endpoint,
+								loop: loop,
+								logger: logger,
+								ready: ready
+							)
+						case 8091, 8094:
+							try await serveApplication(
+								responder: responder,
+								node: node,
+								endpoint: endpoint,
+								transportSecurity: port == 8094 ? .custom(tls) : .plaintext,
+								loop: loop,
+								logger: logger,
+								ready: ready
+							)
+						default:
+							try await listen(node: node, endpoint: endpoint, loop: loop, logger: logger, ready: ready)
+						}
 					}
 				}
 			}
@@ -213,38 +223,41 @@ struct BridgeNativeTests {
 		)
 	}
 
+	/// Runs an `Application` on the endpoint until cancellation.
+	private func serveApplication<Responder: HTTPResponder>(
+		responder: Responder,
+		node: TailscaleNode,
+		endpoint: SocketEndpoint,
+		transportSecurity: TransportSecurity<TLSConfiguration> = .plaintext,
+		loop: any EventLoop,
+		logger: Logger,
+		ready: BridgeListenerReadiness
+	) async throws(any Error) where Responder.Context: InitializableFromSource<ApplicationRequestContextSource> {
+		let application = try Application(
+			responder: responder,
+			server: .tailscale(
+				node: node,
+				at: endpoint,
+				transportSecurity: transportSecurity,
+				maximumConnections: 4,
+				onListening: { _ in await ready.opened() }
+			),
+			eventLoopGroupProvider: .shared(loop),
+			logger: logger
+		)
+		try await application.run()
+	}
+
 	private func listen(
 		node: TailscaleNode,
-		address: IPAddress,
-		port: UInt16,
+		endpoint: SocketEndpoint,
 		loop: any EventLoop,
-		http: HTTPConnectionHandler,
 		logger: Logger,
 		ready: BridgeListenerReadiness
 	) async throws(any Error) {
+		let port = endpoint.port
 		do {
-			if port == 8095 {
-				let service = HTTPServerService(
-					node: node,
-					server: HTTPServer(at: .init(address: address, port: port), handler: http),
-					on: loop
-				)
-				try await ServiceGroup.runUntilComplete(services: [
-					service,
-					ClosureService {
-						_ = try await service.endpoint
-						await ready.opened()
-						try await gracefulShutdown()
-					},
-				])
-				return
-			}
-			if port == 8091 || port == 8094 || port == 8095 {
-				try await HTTPServer(at: .init(address: address, port: port), handler: http, maximumConnections: 4)
-					.run(node: node, on: loop) { _ in await ready.opened() }
-				return
-			}
-			try await node.withTCPListener(at: .init(address: address, port: port)) { listener in
+			try await node.withTCPListener(at: endpoint) { listener in
 				await ready.opened()
 				let acceptor = listener.acceptor
 				await withTaskGroup(of: Void.self) { workers in
@@ -255,13 +268,7 @@ struct BridgeNativeTests {
 							while !Task.isCancelled {
 								do {
 									try await acceptor.withConnection { stream in
-										try await serveConnection(
-											stream: stream,
-											port: port,
-											loop: loop,
-											http: http,
-											logger: logger
-										)
+										try await serveConnection(stream: stream, port: port, loop: loop)
 									}
 								} catch {
 									// Report per-connection failures and continue accepting.
@@ -280,9 +287,7 @@ struct BridgeNativeTests {
 	private func serveConnection(
 		stream: borrowing TCPStream,
 		port: UInt16,
-		loop: any EventLoop,
-		http: HTTPConnectionHandler,
-		logger: Logger
+		loop: any EventLoop
 	) async throws(any Error) {
 		switch port {
 		case 8092:

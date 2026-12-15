@@ -4,6 +4,7 @@
 import HTTPTypes
 import Hummingbird
 import HummingbirdCore
+import Logging
 import NIOCore
 import NIOPosix
 @_spi(TestSupport) import Tailscale
@@ -12,7 +13,22 @@ import TailscaleHummingbird
 import Testing
 
 @Suite("Hummingbird listener ownership", .timeLimit(.minutes(1)))
-struct HTTPServerTests {
+struct ApplicationServerTests {
+	// The adapter's `server(...)` must witness Hummingbird's protocol
+	// requirement. A signature mismatch (such as a closure isolation that
+	// differs from Hummingbird's) would silently select the default TCP server.
+	@Test("The builder replaces Hummingbird's TCP server")
+	func replacesTCPServer() throws(any Error) {
+		let node = try TailscaleNode()
+		let service = try HTTPServerBuilder.tailscale(node: node, port: 8080).buildServer(
+			configuration: .init(),
+			eventLoopGroup: MultiThreadedEventLoopGroup.singleton,
+			logger: Logger(label: "builder"),
+			responder: { _, _, _ in }
+		)
+		#expect(String(reflecting: type(of: service)).hasSuffix(".TailnetHTTPServer"))
+	}
+
 	@Test(
 		"Middleware, HTTP errors, failed clients and joined shutdown preserve the node",
 		arguments: [false, true]
@@ -33,14 +49,22 @@ struct HTTPServerTests {
 				router.get("/broken") { _, _ -> String in
 					throw IntegrationProbeError.external("application failure")
 				}
-				let handler = try HTTPConnectionHandler(responder: router.buildResponder())
-				let server = HTTPServer(at: endpoint, handler: handler, maximumConnections: 1)
-				let (ready, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+				let listening = ListeningSignal()
+				let application = try Application(
+					router: router,
+					server: .tailscale(
+						node: node,
+						at: endpoint,
+						maximumConnections: 1,
+						onListening: listening.callback
+					),
+					eventLoopGroupProvider: .shared(loops),
+					logger: Logger(label: "listener-ownership")
+				)
 				try await withThrowingTaskGroup(of: Void.self) { group in
-					defer { group.cancelAll(); signal.finish() }
-					group.addTask { try await server.run(node: node, on: loops) { _ in signal.yield(()) } }
-					var readiness = ready.makeAsyncIterator()
-					#expect(await readiness.next() != nil)
+					defer { group.cancelAll(); listening.finish() }
+					group.addTask { try await application.run() }
+					#expect(try await listening.next() == endpoint)
 					// A client can disappear before sending a request without stopping service.
 					try await node.withTCPConnection(to: endpoint) { _ in }
 					for (path, status) in [("/hello", 200), ("/denied", 403), ("/missing", 404), ("/broken", 500)] {

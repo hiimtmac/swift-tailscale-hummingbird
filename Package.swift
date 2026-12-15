@@ -50,30 +50,31 @@ let package = Package(
 		.package(url: "https://github.com/apple/swift-docc-plugin.git", from: "1.4.3"),
 		.package(url: "https://github.com/swift-server/swift-service-lifecycle.git", from: "2.10.0"),
 		.package(url: "https://github.com/swift-server/async-http-client.git", from: "1.37.0"),
-		.package(url: "https://github.com/hummingbird-project/hummingbird.git", from: "2.29.0", traits: []),
+		// hummingbird#959 (custom `ServerChildChannel.server`) is on main but not yet tagged.
+		.package(
+			url: "https://github.com/hummingbird-project/hummingbird.git",
+			revision: "3be50d9eb03d2e26baca360c30c768fe561daefa",
+			traits: []
+		),
 		.package(url: "https://github.com/apple/swift-http-types.git", from: "1.8.0", traits: []),
 		.package(url: "https://github.com/apple/swift-log.git", from: "1.14.0"),
 		.package(url: "https://github.com/apple/swift-nio.git", from: "2.106.0"),
-		.package(url: "https://github.com/apple/swift-nio-extras.git", from: "1.35.2"),
+		.package(url: "https://github.com/apple/swift-nio-extras.git", from: "1.35.5"),
 		.package(url: "https://github.com/apple/swift-nio-ssl.git", from: "2.37.6"),
 	],
 	targets: [
 		.target(
 			name: "TailscaleHummingbird",
 			dependencies: [
-				.product(name: "HTTPTypes", package: "swift-http-types"),
 				.product(name: "Hummingbird", package: "hummingbird"),
 				.product(name: "HummingbirdCore", package: "hummingbird"),
-				.product(name: "HummingbirdTLS", package: "hummingbird"),
 				.product(name: "Logging", package: "swift-log"),
 				.product(name: "NIOCore", package: "swift-nio"),
-				.product(name: "NIOHTTP1", package: "swift-nio"),
 				.product(name: "NIOSSL", package: "swift-nio-ssl"),
 				.product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
 				.product(name: "Tailscale", package: "swift-tailscale"),
 				.product(name: "TailscaleHTTPS", package: "swift-tailscale"),
 				.product(name: "TailscaleNIO", package: "swift-tailscale"),
-				.product(name: "TailscaleServiceLifecycle", package: "swift-tailscale-service-lifecycle"),
 			],
 			swiftSettings: languageSettings
 		),

@@ -10,7 +10,7 @@ struct ManagedCertificateAdapterTests {
 	@Test("The adapter serves certificates before and after renewal")
 	func renewal() async throws(any Error) {
 		try await ManagedCertificateTestSupport.withRenewal { manager, root, renew in
-			let probe = try ManagedHTTPAdapterProbe(manager: manager)
+			let probe = ManagedHTTPAdapterProbe(manager: manager)
 			try await manager.ready()
 			try await probe.verify(root: root)
 			try await renew()

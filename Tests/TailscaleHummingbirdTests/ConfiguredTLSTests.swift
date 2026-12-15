@@ -6,7 +6,7 @@ import NIOCore
 import NIOPosix
 import NIOSSL
 @_spi(AdapterSupport) import TailscaleHTTPS
-@testable import TailscaleHummingbird
+import TailscaleHummingbird
 @_spi(AdapterSupport) import TailscaleNIO
 @_spi(TestSupport) import TailscaleTestSupport
 import Testing
@@ -31,10 +31,6 @@ struct ConfiguredTLSTests {
 			#expect(context.remoteAddress?.ipAddress == "100.64.0.1")
 			return expectedBody
 		}
-		let handler = try HTTPConnectionHandler(
-			responder: router.buildResponder(),
-			transportSecurity: .custom(config)
-		)
 		var clientConfig = TLSConfiguration.makeClientConfiguration()
 		if mode != "untrusted" {
 			let ca = try NIOSSLCertificate(bytes: Array(TLSFixtures.ca.utf8), format: .pem)
@@ -43,14 +39,12 @@ struct ConfiguredTLSTests {
 		let clientTLS = try NIOSSLContext(configuration: clientConfig)
 		let loops = MultiThreadedEventLoopGroup(numberOfThreads: 1)
 		do {
-			try await BridgeConnectionFixture.withPair { stream, loop in
-				do {
-					try await handler.handle(stream: stream, on: loop)
-				} catch {
-					// A rejected TLS peer may reset TCP while the server sends its alert.
-					if trusted { throw error }
-				}
-			} client: { stream in
+			// A rejected TLS peer may reset TCP while the server sends its alert;
+			// `Application` isolates that connection failure.
+			try await ApplicationFixture.withConnection(
+				responder: router.buildResponder(),
+				transportSecurity: .custom(config)
+			) { stream in
 				do {
 					try await TCPChannelBridge().withChannel(
 						stream: stream,

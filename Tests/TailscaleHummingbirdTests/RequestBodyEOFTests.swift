@@ -37,10 +37,7 @@ struct RequestBodyEOFTests {
 			}
 			return Response(status: .ok, body: .init(byteBuffer: ByteBuffer(string: "cancelled")))
 		}
-		let handler = try HTTPConnectionHandler(responder: router.buildResponder())
-		try await BridgeConnectionFixture.withPair { stream, loop in
-			try await handler.handle(stream: stream, on: loop)
-		} client: { stream in
+		try await ApplicationFixture.withConnection(responder: router.buildResponder()) { stream in
 			let request =
 				"POST /cancel HTTP/1.1\r\nHost: proof\r\nContent-Length: \(payload.utf8.count)\r\n\r\n\(payload)"
 			try await stream.writeAll(Array(request.utf8))
@@ -87,10 +84,7 @@ struct RequestBodyEOFTests {
 				signal.finish()
 			}
 		}
-		let handler = try HTTPConnectionHandler(responder: router.buildResponder())
-		try await BridgeConnectionFixture.withPair { stream, loop in
-			try await handler.handle(stream: stream, on: loop)
-		} client: { stream in
+		try await ApplicationFixture.withConnection(responder: router.buildResponder()) { stream in
 			let request =
 				"POST /close HTTP/1.1\r\nHost: proof\r\nContent-Length: \(payload.utf8.count)\r\n\r\n\(payload)"
 			try await stream.writeAll(Array(request.utf8))
@@ -124,10 +118,7 @@ struct RequestBodyEOFTests {
 			}
 			return Response(status: .ok, body: .init(byteBuffer: ByteBuffer(string: "cancelled")))
 		}
-		let handler = try HTTPConnectionHandler(responder: router.buildResponder())
-		try await BridgeConnectionFixture.withPair { stream, loop in
-			try await handler.handle(stream: stream, on: loop)
-		} client: { stream in
+		try await ApplicationFixture.withConnection(responder: router.buildResponder()) { stream in
 			try await stream.writeAll(Self.chunkedRequest(path: "/cancel"))
 			var readiness = started.makeAsyncIterator()
 			#expect(await readiness.next() != nil)
@@ -160,10 +151,7 @@ struct RequestBodyEOFTests {
 			}
 			return try await request.body.consumeWithInboundCloseHandler(operation) {}
 		}
-		let handler = try HTTPConnectionHandler(responder: router.buildResponder())
-		try await BridgeConnectionFixture.withPair { stream, loop in
-			try await handler.handle(stream: stream, on: loop)
-		} client: { stream in
+		try await ApplicationFixture.withConnection(responder: router.buildResponder()) { stream in
 			try await stream.writeAll(Self.chunkedRequest(path: "/fail"))
 			signal.yield(())
 			try await stream.finishSending()

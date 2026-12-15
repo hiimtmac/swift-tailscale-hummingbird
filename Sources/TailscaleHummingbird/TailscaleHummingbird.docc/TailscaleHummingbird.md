@@ -1,6 +1,6 @@
 # ``TailscaleHummingbird``
 
-Serve ordinary Hummingbird 2 routers and middleware on tailnet TCP listeners of an embedded Tailscale node.
+Serve Hummingbird 2 applications on tailnet TCP listeners of an embedded Tailscale node.
 
 ## Topics
 
@@ -15,7 +15,6 @@ Serve ordinary Hummingbird 2 routers and middleware on tailnet TCP listeners of 
 
 ### Serving
 
-- ``HTTPServer``
-- ``HTTPConnectionHandler``
+- ``HummingbirdCore/HTTPServerBuilder``
 - ``PeerRequestContext``
-- ``HTTPConnectionHandler/ConfigurationError``
+- ``TailnetServerConfigurationError``

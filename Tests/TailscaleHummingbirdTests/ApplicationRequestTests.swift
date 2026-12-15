@@ -4,9 +4,9 @@
 import Hummingbird
 import HummingbirdCore
 import Logging
+import NIOPosix
 @_spi(TestSupport) import Tailscale
 import TailscaleHummingbird
-@_spi(AdapterSupport) import TailscaleNIO
 @_spi(TestSupport) import TailscaleTestSupport
 import Testing
 
@@ -25,8 +25,40 @@ private struct RequestIDMiddleware: RouterMiddleware {
 	}
 }
 
-@Suite("Hummingbird request IDs", .timeLimit(.minutes(1)))
-struct RequestIDTests {
+@Suite("Hummingbird Application request handling", .timeLimit(.minutes(1)))
+struct ApplicationRequestTests {
+	@Test("Responses carry Application's Date header and the configured Server header")
+	func applicationHeaders() async throws(any Error) {
+		let router = Router(context: PeerRequestContext.self)
+		router.get("/") { _, _ in "headers" }
+		let responder = router.buildResponder()
+		try await MultiThreadedEventLoopGroup.withEventLoopGroup(numberOfThreads: 1) { loops in
+			try await BridgeNodeFixture.withNode { node in
+				let endpoint = try await SocketEndpoint(address: node.ipv4Address(), port: 8090)
+				let listening = ListeningSignal()
+				let application = try Application(
+					responder: responder,
+					server: .tailscale(node: node, at: endpoint, onListening: listening.callback),
+					configuration: .init(serverName: "tailnet-test"),
+					eventLoopGroupProvider: .shared(loops),
+					logger: Logger(label: "application-headers")
+				)
+				try await ApplicationFixture.run(application, listening: listening) { _ throws(any Error) in
+					let bytes = try await ExampleHTTPFixture.receive(
+						node: node,
+						endpoint: endpoint,
+						request: "GET / HTTP/1.1\r\nHost: proof\r\nConnection: close\r\n\r\n"
+					)
+					let head = String(decoding: bytes, as: UTF8.self).split(separator: "\r\n\r\n").first ?? ""
+					let fields = head.split(separator: "\r\n").dropFirst().map { $0.lowercased() }
+					#expect(head.hasPrefix("HTTP/1.1 200 OK"))
+					#expect(fields.contains("server: tailnet-test"))
+					#expect(fields.contains { $0.hasPrefix("date: ") && $0.hasSuffix(" gmt") })
+				}
+			}
+		}
+	}
+
 	@Test("Each request has its own ID, shared by middleware, the route and Logger.current")
 	func requestIDs() async throws(any Error) {
 		let router = Router(context: PeerRequestContext.self)
@@ -42,11 +74,16 @@ struct RequestIDTests {
 		}
 		var logger = Logger(label: "request-id-test")
 		logger[metadataKey: "application"] = "kept"
-		let handler = try HTTPConnectionHandler(responder: router.buildResponder(), logger: logger)
+		let responder = router.buildResponder()
 		let request = Array("GET /id HTTP/1.1\r\nHost: proof\r\n\r\n".utf8)
 		var ids: [String] = []
 		for requests in [2, 1] {
-			let received = try await Self.exchange(handler: handler, request: request, count: requests)
+			let received = try await Self.exchange(
+				responder: responder,
+				logger: logger,
+				request: request,
+				count: requests
+			)
 			ids.append(contentsOf: received)
 		}
 		#expect(ids.count == 3)
@@ -56,14 +93,13 @@ struct RequestIDTests {
 	/// Sends `count` keep-alive requests on one connection and returns each
 	/// response's ID after checking that all three readers agree.
 	private static func exchange(
-		handler: HTTPConnectionHandler,
+		responder: RouterResponder<PeerRequestContext>,
+		logger: Logger,
 		request: [UInt8],
 		count: Int
 	) async throws(any Error) -> [String] {
 		let (results, continuation) = AsyncStream<[String]>.makeStream(bufferingPolicy: .bufferingNewest(1))
-		try await BridgeConnectionFixture.withPair { stream, loop in
-			try await handler.handle(stream: stream, on: loop)
-		} client: { stream in
+		try await ApplicationFixture.withConnection(responder: responder, logger: logger) { stream in
 			var text = ""
 			for _ in 0..<count {
 				try await stream.writeAll(request)

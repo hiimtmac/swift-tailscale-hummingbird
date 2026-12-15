@@ -8,6 +8,7 @@ import NIOCore
 import NIOHTTP1
 import NIOPosix
 import ServiceLifecycle
+import Synchronization
 @_spi(TestSupport) import Tailscale
 import TailscaleAsyncHTTPClient
 import TailscaleHummingbird
@@ -22,17 +23,18 @@ struct ServerCompositionTests {
 		try await MultiThreadedEventLoopGroup.withEventLoopGroup(numberOfThreads: 1) { loops in
 			try await BridgeNodeFixture.withNode { node in
 				let address = try await SocketEndpoint(address: node.ipv4Address(), port: 8100)
-				let handler = try HTTPConnectionHandler(
-					responder: ExampleHTTPFixture.routes().router().buildResponder()
-				)
-				let server = HTTPServerService(
-					node: node,
-					server: HTTPServer(at: address, handler: handler),
-					on: loops
+				let listening = ListeningSignal()
+				defer { listening.finish() }
+				var application = try Application(
+					responder: ExampleHTTPFixture.routes().router().buildResponder(),
+					server: .tailscale(node: node, at: address, onListening: listening.callback),
+					eventLoopGroupProvider: .shared(loops),
+					logger: Logger(label: "shared-clients")
 				)
 				let proxy = ProxyService(node: node)
+				application.addServices(proxy)
 				let requests = ClosureService {
-					let endpoint = try await server.endpoint
+					let endpoint = try await listening.next()
 					try await ExampleHTTPClients.run(endpoint: endpoint, proxy: proxy, on: loops, firstCount: 0)
 					// Client cleanup leaves the independently owned server/node usable.
 					let reply = try await ExampleHTTPFixture.request(
@@ -42,8 +44,7 @@ struct ServerCompositionTests {
 					)
 					#expect(reply.status == 200)
 				}
-				try await ServiceGroup.runUntilComplete(services: [proxy, server, requests])
-				await #expect(throws: LifecycleError.stopped) { try await server.endpoint }
+				try await ServiceGroup.runUntilComplete(services: [application, requests])
 				await #expect(throws: SocketScopeError<Never>.operation(.connectionReset)) {
 					try await node.withTCPConnection(to: address) { _ in }
 				}
@@ -53,8 +54,11 @@ struct ServerCompositionTests {
 		}
 	}
 
-	@Test("Explicit shutdown cancels and joins an active response; duplicate ownership leaves it running")
-	func cancelActiveResponse() async throws(any Error) {
+	@Test(
+		"Cancellation, or graceful shutdown without a drain, cancels and joins an active response",
+		arguments: [false, true]
+	)
+	func cancelActiveResponse(graceful: Bool) async throws(any Error) {
 		try await MultiThreadedEventLoopGroup.withEventLoopGroup(numberOfThreads: 1) { loops in
 			try await BridgeNodeFixture.withNode { node in
 				let address = try await SocketEndpoint(address: node.ipv4Address(), port: 8100)
@@ -74,18 +78,34 @@ struct ServerCompositionTests {
 						}
 					)
 				}
-				let handler = try HTTPConnectionHandler(responder: router.buildResponder())
-				let server = HTTPServerService(
-					node: node,
-					server: HTTPServer(at: address, handler: handler),
-					on: loops
+				let listening = ListeningSignal()
+				defer { listening.finish() }
+				let application = try Application(
+					router: router,
+					server: .tailscale(node: node, at: address, onListening: listening.callback),
+					eventLoopGroupProvider: .shared(loops),
+					logger: Logger(label: "cancel-active-response")
 				)
+				let group = ServiceGroup(
+					configuration: .init(services: [application], logger: Logger(label: "cancel-active-response"))
+				)
+				let (stop, stopping) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+				defer { stopping.finish() }
 				try await withThrowingTaskGroup(of: Void.self) { tasks in
 					defer { tasks.cancelAll() }
-					tasks.addTask { try await server.run() }
-					_ = try await server.endpoint
-					await #expect(throws: LifecycleError.alreadyStarted) { try await server.run() }
-					#expect(try await server.endpoint == address)
+					tasks.addTask {
+						// Its own task group, so cancellation reaches only the application.
+						try await withThrowingTaskGroup(of: Void.self) { application in
+							application.addTask { try await group.run() }
+							application.addTask { for await _ in stop { break } }
+							// The application ends after graceful shutdown, or the stop
+							// signal arrives first; either way cancel the other task.
+							try await application.next()
+							application.cancelAll()
+							try await application.waitForAll()
+						}
+					}
+					#expect(try await listening.next() == address)
 					tasks.addTask {
 						// Shutdown cancels the pending response. Its head may or may not
 						// have reached TCP before cancellation, so the client sees either
@@ -106,10 +126,13 @@ struct ServerCompositionTests {
 					}
 					var iterator = started.makeAsyncIterator()
 					_ = try #require(await iterator.next())
-					await server.shutdown()
+					if graceful {
+						await group.triggerGracefulShutdown()
+					} else {
+						stopping.yield(())
+					}
 					var completion = finished.makeAsyncIterator()
 					_ = try #require(await completion.next())
-					await #expect(throws: LifecycleError.stopped) { try await server.endpoint }
 					try await tasks.waitForAll()
 				}
 				try await node.withTCPListener(at: address) { _ in }
@@ -117,54 +140,48 @@ struct ServerCompositionTests {
 		}
 	}
 
-	@Test("Shutdown or cancellation before startup prevents listener publication", arguments: [false, true])
+	@Test("Shutdown or cancellation before the node is online never binds", arguments: [false, true])
 	func stopBeforeStartup(cancel: Bool) async throws(any Error) {
 		try await MultiThreadedEventLoopGroup.withEventLoopGroup(numberOfThreads: 1) { loops in
+			// The node never runs, so its addresses never become known.
 			let node = try TailscaleNode()
-			let endpoint = try SocketEndpoint(address: IPAddress("100.64.0.1"), port: 8100)
-			let handler = try HTTPConnectionHandler(
-				responder: ExampleHTTPFixture.routes().router().buildResponder()
+			let bound = Mutex(false)
+			let application = try Application(
+				router: ExampleHTTPFixture.routes().router(),
+				server: .tailscale(node: node, port: 8100, onListening: { _ in bound.withLock { $0 = true } }),
+				eventLoopGroupProvider: .shared(loops),
+				logger: Logger(label: "stop-before-startup")
 			)
-			let server = HTTPServerService(
-				node: node,
-				server: HTTPServer(at: endpoint, handler: handler),
-				on: loops
+			let group = ServiceGroup(
+				configuration: .init(services: [application], logger: Logger(label: "stop-before-startup"))
 			)
-			if cancel {
-				try await withThrowingTaskGroup(of: Void.self) { tasks in
-					tasks.cancelAll()
-					tasks.addTask { try await server.run() }
-					try await tasks.waitForAll()
-				}
-			} else {
-				await server.shutdown()
-				await #expect(throws: LifecycleError.stopped) { try await server.run() }
+			try await withThrowingTaskGroup(of: Void.self) { tasks in
+				tasks.addTask { try await group.run() }
+				await Task.yield()
+				if cancel { tasks.cancelAll() } else { await group.triggerGracefulShutdown() }
+				try await tasks.waitForAll()
 			}
-			await #expect(throws: LifecycleError.stopped) { try await server.endpoint }
+			#expect(!bound.withLock { $0 })
 		}
 	}
 
-	@Test("Rejected endpoint wakes readiness waiters and preserves the node")
+	@Test("Rejected endpoint fails the application and preserves the node")
 	func failedBinding() async throws(any Error) {
 		try await MultiThreadedEventLoopGroup.withEventLoopGroup(numberOfThreads: 1) { loops in
 			try await BridgeNodeFixture.withNode { node in
 				let address = try await SocketEndpoint(address: node.ipv4Address(), port: 8100)
-				let handler = try HTTPConnectionHandler(
-					responder: ExampleHTTPFixture.routes().router().buildResponder()
-				)
 				try await node.withTCPListener(at: address) { _ in
-					let server = HTTPServerService(
-						node: node,
-						server: HTTPServer(at: .init(address: address.address, port: 0), handler: handler),
-						on: loops
+					let application = try Application(
+						router: ExampleHTTPFixture.routes().router(),
+						server: .tailscale(
+							node: node,
+							at: .init(address: address.address, port: 0),
+							onListening: { _ in Issue.record("Rejected endpoint was published") }
+						),
+						eventLoopGroupProvider: .shared(loops),
+						logger: Logger(label: "failed-binding")
 					)
-					await #expect(throws: (any Error).self) {
-						try await ServiceGroup.runUntilComplete(services: [
-							server, ClosureService { _ = try await server.endpoint },
-						])
-					}
-					await #expect(throws: (any Error).self) { try await server.endpoint }
-					await server.shutdown()
+					await #expect(throws: (any Error).self) { try await application.run() }
 				}
 				try await node.withTCPListener(at: address) { _ in }
 			}
@@ -195,20 +212,26 @@ struct ServerCompositionTests {
 						}
 					)
 				}
-				let handler = try HTTPConnectionHandler(responder: router.buildResponder())
-				let server = HTTPServerService(
-					node: node,
-					server: HTTPServer(at: address, handler: handler),
-					on: loops,
-					gracefulShutdownTimeout: timesOut ? .milliseconds(200) : .seconds(30)
+				let listening = ListeningSignal()
+				defer { listening.finish() }
+				let application = try Application(
+					router: router,
+					server: .tailscale(
+						node: node,
+						at: address,
+						gracefulShutdownTimeout: timesOut ? .milliseconds(200) : .seconds(30),
+						onListening: listening.callback
+					),
+					eventLoopGroupProvider: .shared(loops),
+					logger: Logger(label: "drain-test")
 				)
 				let group = ServiceGroup(
-					configuration: .init(services: [server], logger: Logger(label: "drain-test"))
+					configuration: .init(services: [application], logger: Logger(label: "drain-test"))
 				)
 				try await withThrowingTaskGroup(of: Void.self) { tasks in
 					defer { tasks.cancelAll() }
 					tasks.addTask { try await group.run() }
-					_ = try await server.endpoint
+					#expect(try await listening.next() == address)
 					tasks.addTask {
 						let bytes = try await node.withTCPConnection(to: address) { stream in
 							try await stream.writeAll(
@@ -227,16 +250,113 @@ struct ServerCompositionTests {
 					_ = try #require(await iterator.next())
 					await group.triggerGracefulShutdown()
 					if !timesOut {
-						// The listener keeps running until the response finishes.
-						try await Task.sleep(for: .milliseconds(100))
-						#expect(try await server.endpoint == address)
+						// The listener keeps accepting during the drain, but a new
+						// connection is closed without a response.
+						let late = try await ExampleHTTPFixture.receive(
+							node: node,
+							endpoint: address,
+							request: "GET /index.html HTTP/1.1\r\nHost: example.test\r\n\r\n"
+						)
+						#expect(late.isEmpty, "\(String(decoding: late, as: UTF8.self))")
 						releasing.yield(())
 					}
 					try await tasks.waitForAll()
 				}
-				await #expect(throws: LifecycleError.stopped) { try await server.endpoint }
 				try await node.withTCPListener(at: address) { _ in }
 			}
 		}
+	}
+
+	@Test("Application services start before the server and stop after it; processes run before listening")
+	func serviceOrdering() async throws(any Error) {
+		try await MultiThreadedEventLoopGroup.withEventLoopGroup(numberOfThreads: 1) { loops in
+			try await BridgeNodeFixture.withNode { node in
+				let address = try await SocketEndpoint(address: node.ipv4Address(), port: 8100)
+				let events = EventLog()
+				let listening = ListeningSignal()
+				defer { listening.finish() }
+				var application = try Application(
+					router: ExampleHTTPFixture.routes().router(),
+					server: .tailscale(
+						node: node,
+						at: address,
+						onListening: { endpoint in
+							events.append("listening")
+							await listening.callback(endpoint)
+						}
+					),
+					eventLoopGroupProvider: .shared(loops),
+					logger: Logger(label: "service-ordering")
+				)
+				application.addServices(
+					ClosureService {
+						events.append("service started")
+						try? await gracefulShutdown()
+						// The server stopped first, so its listener is released.
+						try await node.withTCPListener(at: address) { _ in }
+						events.append("service stopped")
+					}
+				)
+				application.beforeServerStarts { events.append("before server") }
+				let group = ServiceGroup(
+					configuration: .init(services: [application], logger: Logger(label: "service-ordering"))
+				)
+				try await withThrowingTaskGroup(of: Void.self) { tasks in
+					defer { tasks.cancelAll() }
+					tasks.addTask { try await group.run() }
+					_ = try await listening.next()
+					let reply = try await ExampleHTTPFixture.request(node: node, endpoint: address, path: "/index.html")
+					#expect(reply.status == 200)
+					await group.triggerGracefulShutdown()
+					try await tasks.waitForAll()
+				}
+				let recorded = events.entries
+				#expect(recorded.last == "service stopped")
+				#expect(recorded.firstIndex(of: "before server")! < recorded.firstIndex(of: "listening")!)
+				#expect(recorded.contains("service started"))
+			}
+		}
+	}
+
+	@Test("A port binds every tailnet address of the node once it is online")
+	func portBinding() async throws(any Error) {
+		try await MultiThreadedEventLoopGroup.withEventLoopGroup(numberOfThreads: 1) { loops in
+			try await BridgeNodeFixture.withNode { node in
+				let listening = ListeningSignal()
+				let application = try Application(
+					router: ExampleHTTPFixture.routes().router(),
+					server: .tailscale(node: node, port: 8100, onListening: listening.callback),
+					eventLoopGroupProvider: .shared(loops),
+					logger: Logger(label: "port-binding")
+				)
+				try await ApplicationFixture.run(application, listening: listening) { first throws(any Error) in
+					let second = try await listening.next()
+					let expected = try await Set([node.ipv4Address(), node.ipv6Address()])
+					#expect(Set([first.address, second.address]) == expected)
+					for endpoint in [first, second] {
+						#expect(endpoint.port == 8100)
+						let reply = try await ExampleHTTPFixture.request(
+							node: node,
+							endpoint: endpoint,
+							path: "/index.html"
+						)
+						#expect(reply.status == 200)
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Records lifecycle events from several tasks in order.
+private final class EventLog: Sendable {
+	private let storage = Mutex<[String]>([])
+
+	func append(_ event: String) {
+		storage.withLock { $0.append(event) }
+	}
+
+	var entries: [String] {
+		storage.withLock { $0 }
 	}
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Hummingbird
+import Logging
 import NIOCore
 import NIOPosix
 @_spi(TestSupport) import Tailscale
@@ -31,11 +32,20 @@ struct AdmissionTests {
 					await state.leave()
 					return "served"
 				}
-				let handler = try HTTPConnectionHandler(responder: router.buildResponder())
-				let server = HTTPServer(at: endpoint, handler: handler, maximumConnections: 2)
+				let application = try Application(
+					router: router,
+					server: .tailscale(
+						node: node,
+						at: endpoint,
+						maximumConnections: 2,
+						onListening: { _ in readySignal.yield(()) }
+					),
+					eventLoopGroupProvider: .shared(loops),
+					logger: Logger(label: "admission")
+				)
 				try await withThrowingTaskGroup(of: Void.self) { group in
 					defer { releaseSignal.finish(); group.cancelAll() }
-					group.addTask { try await server.run(node: node, on: loops) { _ in readySignal.yield(()) } }
+					group.addTask { try await application.run() }
 					var readiness = ready.makeAsyncIterator()
 					#expect(await readiness.next() != nil)
 					for _ in 0..<3 {

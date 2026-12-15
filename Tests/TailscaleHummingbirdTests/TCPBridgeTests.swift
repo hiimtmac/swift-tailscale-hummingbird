@@ -2,13 +2,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 import Hummingbird
-import HummingbirdCore
 import Logging
 import NIOCore
 import NIOPosix
 @_spi(TestSupport) import Tailscale
 import TailscaleHummingbird
-@_spi(AdapterSupport) import TailscaleNIO
 @_spi(TestSupport) import TailscaleTestSupport
 import Testing
 
@@ -30,14 +28,14 @@ struct TCPBridgeTests {
 					#expect(context.remoteAddress?.port != 8080)
 					return "Hello world!"
 				}
-				let responder = router.buildResponder()
-				let logger = Logger(label: "tcp-bridge-proof")
-				let http = try HTTPConnectionHandler(responder: responder, logger: logger)
-				try await node.withTCPListener(at: endpoint) { listener in
-					let acceptor = listener.acceptor
-					async let server: Void = acceptor.withConnection { stream in
-						try await http.handle(stream: stream, on: loops.next())
-					}
+				let listening = ListeningSignal()
+				let application = try Application(
+					router: router,
+					server: .tailscale(node: node, at: endpoint, onListening: listening.callback),
+					eventLoopGroupProvider: .shared(loops),
+					logger: Logger(label: "tcp-bridge-proof")
+				)
+				try await ApplicationFixture.run(application, listening: listening) { _ throws(any Error) in
 					try await node.withTCPConnection(to: endpoint) { stream throws(NodeError) in
 						try await stream.writeAll(Array("GET / HTTP/1.1\r\nHost: proof.ts.net\r\n\r\n".utf8))
 						try await stream.finishSending()
@@ -49,10 +47,9 @@ struct TCPBridgeTests {
 						#expect(text.hasPrefix("HTTP/1.1 200 OK\r\n"))
 						#expect(text.hasSuffix("Hello world!"))
 					}
-					try await server
 				}
-				// The bridge owns neither the node nor its listener. Rebinding and a
-				// sibling UDP socket remain usable after the HTTP connection ends.
+				// The application owns neither the node nor its stack. Rebinding and a
+				// sibling UDP socket remain usable after it stops.
 				try await node.withTCPListener(at: endpoint) { _ in }
 				try await node.withUDPSocket(at: endpoint) { socket throws(NodeError) in
 					try await socket.send([42], to: endpoint)

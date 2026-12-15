@@ -6,11 +6,9 @@ import Hummingbird
 import NIOCore
 import NIOPosix
 import PlatformFoundation
-import ServiceLifecycle
 import Tailscale
 import TailscaleHummingbird
 import TailscaleServiceLifecycle
-import UnixSignals
 
 @main
 struct Hello {
@@ -66,14 +64,23 @@ struct Hello {
 		)
 		let loops = MultiThreadedEventLoopGroup(numberOfThreads: 1)
 		do {
-			let handler = try HTTPConnectionHandler(responder: responder)
-			try await ServiceGroup.runUntilComplete(
-				services: [
-					NodeService(node),
-					HelloServer(node: node, handler: handler, loops: loops),
-				],
-				gracefulShutdownSignals: [.sigint, .sigterm]
+			// Serves every tailnet address of the node once it is online.
+			var application = try Application(
+				responder: responder,
+				server: .tailscale(node: node, port: 8080) { bound in
+					let host = bound.address.isIPv4 ? "\(bound.address)" : "[\(bound.address)]"
+					print("Serving http://\(host):\(bound.port)/index.html")
+				},
+				eventLoopGroupProvider: .shared(loops)
 			)
+			// `Application` runs its services before the server and stops them after it.
+			application.addServices(NodeService(node))
+			application.beforeServerStarts {
+				if case .interactiveRequired(let login) = try await node.authorization() {
+					print("Authorize this node: \(login)")
+				}
+			}
+			try await application.runService()
 		} catch {
 			// A listener can observe stack closure before run() reports its cause.
 			// The joined node state preserves that initiating service failure.

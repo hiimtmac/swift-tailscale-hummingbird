@@ -18,7 +18,12 @@ let package = Package(
 		.package(path: "../.."),
 		.sibling("swift-tailscale-service-lifecycle"),
 		.sibling("swift-tailscale"),
-		.package(url: "https://github.com/hummingbird-project/hummingbird.git", exact: "2.29.0", traits: []),
+		// hummingbird#959 (custom `ServerChildChannel.server`) is on main but not yet tagged.
+		.package(
+			url: "https://github.com/hummingbird-project/hummingbird.git",
+			revision: "3be50d9eb03d2e26baca360c30c768fe561daefa",
+			traits: []
+		),
 		.package(url: "https://github.com/swift-server/swift-service-lifecycle.git", exact: "2.13.0"),
 		.package(url: "https://github.com/apple/swift-nio.git", exact: "2.106.0"),
 	],
@@ -27,7 +32,6 @@ let package = Package(
 			name: "Hello",
 			dependencies: [
 				.product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
-				.product(name: "UnixSignals", package: "swift-service-lifecycle"),
 				.product(name: "TailscaleServiceLifecycle", package: "swift-tailscale-service-lifecycle"),
 				.product(name: "TailscaleHummingbird", package: "swift-tailscale-hummingbird"),
 				.product(name: "PlatformFoundation", package: "swift-tailscale"),
